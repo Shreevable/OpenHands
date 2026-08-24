@@ -1,6 +1,6 @@
 import { create } from "zustand";
 
-export type PendingUserMessageStatus = "sending" | "error";
+export type PendingUserMessageStatus = "uploading" | "sending" | "error";
 
 /**
  * How long a pending message is allowed to stay in "sending" state before we
@@ -30,6 +30,14 @@ export interface PendingUserMessage {
    */
   content: string;
   status: PendingUserMessageStatus;
+  /**
+   * Number of attachments uploaded so far / total attachments. Only set while
+   * `status === "uploading"`. When `total === 1` there is no partial signal
+   * to report (the single upload either hasn't started or has finished), so
+   * the UI treats that case as indeterminate rather than showing a
+   * misleading 0%-then-100% jump.
+   */
+  uploadProgress?: { completed: number; total: number };
   imageUrls: string[];
   fileUrls: string[];
   timestamp: string;
@@ -49,6 +57,19 @@ export interface EnqueuePendingMessagePayload {
    * that don't transform the content (e.g. git-control-bar, task-card).
    */
   content?: string;
+  /**
+   * Initial status for the message. Defaults to `"sending"`. Pass
+   * `"uploading"` when attachments need to be transferred before the
+   * WebSocket message is dispatched.
+   */
+  status?: PendingUserMessageStatus;
+  /**
+   * Initial upload progress. Pass `{ completed: 0, total: fileCount }`
+   * alongside `status: "uploading"` so a multi-file upload shows numeric
+   * progress (e.g. "0/3") from the very first render instead of a flash of
+   * the indeterminate state before the first file resolves.
+   */
+  uploadProgress?: { completed: number; total: number };
   imageUrls?: string[];
   fileUrls?: string[];
   timestamp?: string;
@@ -62,12 +83,30 @@ interface OptimisticUserMessageActions {
    * it's still in "sending" state when the timer fires.
    */
   enqueuePendingMessage: (payload: EnqueuePendingMessagePayload) => string;
-  /** Mark a pending message as failed (the API rejected it). */
+  /** Mark a pending message as failed (the API rejected it or the upload failed). */
   markPendingMessageError: (id: string, errorMessage?: string) => void;
   /** Mark a pending message as sending again (used when retrying). */
   markPendingMessageSending: (id: string) => void;
   /** Drop a pending message from the queue (e.g., after success/cancellation). */
   removePendingMessage: (id: string) => void;
+  /**
+   * Update the upload progress on an `"uploading"` message.
+   */
+  updatePendingMessageUploadProgress: (
+    id: string,
+    uploadProgress: { completed: number; total: number },
+  ) => void;
+  /**
+   * Transition a message from `"uploading"` to `"sending"` once the upload
+   * finishes, baking in the final `content`/`fileUrls` (which may include the
+   * appended "Files uploaded: …" block that isn't known until upload
+   * completes). Arms the send watchdog, mirroring what `enqueuePendingMessage`
+   * does for messages that start out in `"sending"`.
+   */
+  markPendingMessageUploaded: (
+    id: string,
+    updates: { content: string; fileUrls: string[] },
+  ) => void;
   /**
    * Remove the pending message that matches the given echoed `content` in
    * the given conversation. Matching is done by exact content equality on
@@ -109,103 +148,143 @@ const generatePendingId = (): string =>
   `pending-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 
 export const useOptimisticUserMessageStore = create<OptimisticUserMessageStore>(
-  (set, get) => ({
-    ...initialState,
-
-    enqueuePendingMessage: (payload) => {
-      const id = generatePendingId();
-      const message: PendingUserMessage = {
-        id,
-        conversationId: payload.conversationId,
-        text: payload.text,
-        content: payload.content ?? payload.text,
-        status: "sending",
-        imageUrls: payload.imageUrls ?? [],
-        fileUrls: payload.fileUrls ?? [],
-        timestamp: payload.timestamp ?? new Date().toISOString(),
-      };
-      set((state) => ({
-        pendingMessages: [...state.pendingMessages, message],
-      }));
-
-      // Watchdog: if the server echo never lands (WS dropped, server crashed,
-      // network partition), flip this entry to "error" so the user gets a
-      // retry link instead of a permanently-pinned "Sending…" bubble.
+  (set, get) => {
+    // Watchdog: if the server echo never lands (WS dropped, server crashed,
+    // network partition), flip this entry to "error" so the user gets a
+    // retry link instead of a permanently-pinned "Sending…" bubble.
+    const armSendWatchdog = (id: string) => {
       setTimeout(() => {
         const current = get().pendingMessages.find((m) => m.id === id);
         if (current?.status === "sending") {
           get().markPendingMessageError(id, "Send timed out");
         }
       }, PENDING_MESSAGE_TIMEOUT_MS);
+    };
 
-      return id;
-    },
+    return {
+      ...initialState,
 
-    markPendingMessageError: (id, errorMessage) =>
-      set((state) => ({
-        pendingMessages: state.pendingMessages.map((message) =>
-          message.id === id
-            ? { ...message, status: "error", errorMessage }
-            : message,
-        ),
-      })),
-
-    markPendingMessageSending: (id) =>
-      set((state) => ({
-        pendingMessages: state.pendingMessages.map((message) =>
-          message.id === id
-            ? { ...message, status: "sending", errorMessage: undefined }
-            : message,
-        ),
-      })),
-
-    removePendingMessage: (id) =>
-      set((state) => ({
-        pendingMessages: state.pendingMessages.filter(
-          (message) => message.id !== id,
-        ),
-      })),
-
-    consumeMatchingPendingMessage: (conversationId, content) => {
-      // Single atomic `set` so the find + filter can't observe an interleaved
-      // mutation from another action. We prefer an exact content match (this
-      // is what makes out-of-order echoes safe: an echo of "world" will pop
-      // the "world" bubble, not the older "hello" one). If no exact match
-      // exists — e.g. the server slightly munged the body — fall back to the
-      // oldest "sending" entry in this conversation so the user doesn't end
-      // up with a permanently-stuck bubble in the happy-path single-message
-      // case.
-      let consumed: PendingUserMessage | null = null;
-      set((state) => {
-        const sending = state.pendingMessages
-          .map((m, i) => ({ m, i }))
-          .filter(
-            ({ m }) =>
-              m.status === "sending" && m.conversationId === conversationId,
-          );
-        if (sending.length === 0) return state;
-        const exact = sending.find(({ m }) => m.content === content);
-        const target = exact ?? sending[0];
-        consumed = target.m;
-        return {
-          pendingMessages: [
-            ...state.pendingMessages.slice(0, target.i),
-            ...state.pendingMessages.slice(target.i + 1),
-          ],
+      enqueuePendingMessage: (payload) => {
+        const id = generatePendingId();
+        const initialStatus = payload.status ?? "sending";
+        const message: PendingUserMessage = {
+          id,
+          conversationId: payload.conversationId,
+          text: payload.text,
+          content: payload.content ?? payload.text,
+          status: initialStatus,
+          uploadProgress: payload.uploadProgress,
+          imageUrls: payload.imageUrls ?? [],
+          fileUrls: payload.fileUrls ?? [],
+          timestamp: payload.timestamp ?? new Date().toISOString(),
         };
-      });
-      return consumed;
-    },
+        set((state) => ({
+          pendingMessages: [...state.pendingMessages, message],
+        }));
 
-    clearPendingMessages: () => set(() => ({ ...initialState })),
+        // Watchdog: if the server echo never lands (WS dropped, server crashed,
+        // network partition), flip this entry to "error" so the user gets a
+        // retry link instead of a permanently-pinned "Sending…" bubble. For
+        // messages that start out "uploading" the watchdog is deferred until
+        // `markPendingMessageUploaded` transitions them to "sending" — an
+        // upload can legitimately take longer than the send timeout.
+        if (initialStatus === "sending") {
+          armSendWatchdog(id);
+        }
 
-    reassignPendingMessages: (fromConversationId, toConversationId) =>
-      set((state) => ({
-        pendingMessages: state.pendingMessages.map((message) =>
-          message.conversationId === fromConversationId
-            ? { ...message, conversationId: toConversationId }
-            : message,
-        ),
-      })),
-  }),
+        return id;
+      },
+
+      markPendingMessageError: (id, errorMessage) =>
+        set((state) => ({
+          pendingMessages: state.pendingMessages.map((message) =>
+            message.id === id
+              ? { ...message, status: "error", errorMessage }
+              : message,
+          ),
+        })),
+
+      markPendingMessageSending: (id) =>
+        set((state) => ({
+          pendingMessages: state.pendingMessages.map((message) =>
+            message.id === id
+              ? { ...message, status: "sending", errorMessage: undefined }
+              : message,
+          ),
+        })),
+
+      removePendingMessage: (id) =>
+        set((state) => ({
+          pendingMessages: state.pendingMessages.filter(
+            (message) => message.id !== id,
+          ),
+        })),
+
+      updatePendingMessageUploadProgress: (id, uploadProgress) =>
+        set((state) => ({
+          pendingMessages: state.pendingMessages.map((message) =>
+            message.id === id ? { ...message, uploadProgress } : message,
+          ),
+        })),
+
+      markPendingMessageUploaded: (id, updates) => {
+        set((state) => ({
+          pendingMessages: state.pendingMessages.map((message) =>
+            message.id === id
+              ? {
+                  ...message,
+                  content: updates.content,
+                  fileUrls: updates.fileUrls,
+                  status: "sending",
+                  uploadProgress: undefined,
+                }
+              : message,
+          ),
+        }));
+        armSendWatchdog(id);
+      },
+
+      consumeMatchingPendingMessage: (conversationId, content) => {
+        // Single atomic `set` so the find + filter can't observe an interleaved
+        // mutation from another action. We prefer an exact content match (this
+        // is what makes out-of-order echoes safe: an echo of "world" will pop
+        // the "world" bubble, not the older "hello" one). If no exact match
+        // exists — e.g. the server slightly munged the body — fall back to the
+        // oldest "sending" entry in this conversation so the user doesn't end
+        // up with a permanently-stuck bubble in the happy-path single-message
+        // case.
+        let consumed: PendingUserMessage | null = null;
+        set((state) => {
+          const sending = state.pendingMessages
+            .map((m, i) => ({ m, i }))
+            .filter(
+              ({ m }) =>
+                m.status === "sending" && m.conversationId === conversationId,
+            );
+          if (sending.length === 0) return state;
+          const exact = sending.find(({ m }) => m.content === content);
+          const target = exact ?? sending[0];
+          consumed = target.m;
+          return {
+            pendingMessages: [
+              ...state.pendingMessages.slice(0, target.i),
+              ...state.pendingMessages.slice(target.i + 1),
+            ],
+          };
+        });
+        return consumed;
+      },
+
+      clearPendingMessages: () => set(() => ({ ...initialState })),
+
+      reassignPendingMessages: (fromConversationId, toConversationId) =>
+        set((state) => ({
+          pendingMessages: state.pendingMessages.map((message) =>
+            message.conversationId === fromConversationId
+              ? { ...message, conversationId: toConversationId }
+              : message,
+          ),
+        })),
+    };
+  },
 );

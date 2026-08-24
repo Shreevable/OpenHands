@@ -14,7 +14,7 @@ import {
   USER_MESSAGE_LINE_HEIGHT_PX,
 } from "./user-message-body";
 
-export type ChatMessagePendingStatus = "sending" | "error";
+export type ChatMessagePendingStatus = "uploading" | "sending" | "error";
 
 interface ChatMessageProps {
   type: SourceType;
@@ -26,6 +26,13 @@ interface ChatMessageProps {
   }>;
   isFromPlanningAgent?: boolean;
   pendingStatus?: ChatMessagePendingStatus;
+  /**
+   * Attachment upload progress. Only meaningful when
+   * `pendingStatus === "uploading"`. When `total === 1` there's no partial
+   * signal available (a single file either hasn't finished or has), so the
+   * bar renders as indeterminate instead of a misleading 0%-then-100% jump.
+   */
+  uploadProgress?: { completed: number; total: number };
   onRetry?: () => void;
   onDismiss?: () => void;
   onStop?: () => void;
@@ -38,6 +45,7 @@ export function ChatMessage({
   actions,
   isFromPlanningAgent = false,
   pendingStatus,
+  uploadProgress,
   onRetry,
   onDismiss,
   onStop,
@@ -76,8 +84,12 @@ export function ChatMessage({
 
   const isPendingUserMessage =
     type === "user" &&
-    (pendingStatus === "error" || pendingStatus === "sending");
-  const canStopPendingMessage = pendingStatus === "sending" && onStop != null;
+    (pendingStatus === "uploading" ||
+      pendingStatus === "sending" ||
+      pendingStatus === "error");
+  const canStopPendingMessage =
+    (pendingStatus === "sending" || pendingStatus === "uploading") &&
+    onStop != null;
   const showStopButton = canStopPendingMessage && isHovering;
   const useTruncatedUserBody = type === "user" && pendingStatus == null;
   const isCollapsed = useTruncatedUserBody && isTruncatable && !isExpanded;
@@ -154,13 +166,18 @@ export function ChatMessage({
           "border border-[#597ff4] bg-tertiary p-4 mt-2",
         pendingStatus === "error" &&
           "border border-[var(--oh-status-error)]/40",
+        pendingStatus === "uploading" && "opacity-60",
         !isPendingUserMessage && "last:mb-4",
       )}
     >
       <div
         className={cn(
           "absolute -top-2.5 -right-2.5 z-10",
-          !isHovering || pendingStatus === "sending" ? "hidden" : "flex",
+          !isHovering ||
+            pendingStatus === "sending" ||
+            pendingStatus === "uploading"
+            ? "hidden"
+            : "flex",
           "items-center gap-1",
         )}
         onClick={(event) => event.stopPropagation()}
@@ -268,6 +285,73 @@ export function ChatMessage({
               {t(I18nKey.CHAT_INTERFACE$MESSAGE_DISMISS)}
             </button>
           ) : null}
+        </div>
+      </div>
+    );
+  }
+
+  if (type === "user" && pendingStatus === "uploading") {
+    // With only one file there's no partial signal to show (it's either not
+    // done or done), so the bar renders as an indeterminate sweep instead of
+    // a numeric width that would otherwise sit at 0% then snap to 100%.
+    const isIndeterminate = !uploadProgress || uploadProgress.total <= 1;
+    const progressPct = isIndeterminate
+      ? 0
+      : Math.round((uploadProgress.completed / uploadProgress.total) * 100);
+    const uploadLabel = isIndeterminate
+      ? t(I18nKey.CHAT_INTERFACE$MESSAGE_UPLOADING)
+      : t(I18nKey.CHAT_INTERFACE$MESSAGE_UPLOADING_PROGRESS, {
+          completed: uploadProgress.completed,
+          total: uploadProgress.total,
+        });
+    return (
+      <div className="flex w-full max-w-full flex-col last:mb-4">
+        {messageBubble}
+        <div className="my-1 w-full py-1">
+          <TextShimmer
+            as="p"
+            role="status"
+            aria-live="polite"
+            data-testid="chat-message-uploading"
+            className="block w-full text-sm font-normal"
+            duration={1.2}
+            spread={2}
+          >
+            {uploadLabel}
+          </TextShimmer>
+          <div
+            role="progressbar"
+            aria-valuenow={isIndeterminate ? undefined : progressPct}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-label={uploadLabel}
+            className="mt-1 h-1 w-full overflow-hidden rounded-full bg-[var(--oh-border)]"
+          >
+            {isIndeterminate ? (
+              <>
+                <style
+                  dangerouslySetInnerHTML={{
+                    __html:
+                      "@keyframes oh-upload-indeterminate{0%{transform:translateX(-100%)}100%{transform:translateX(300%)}}",
+                  }}
+                />
+                <div
+                  data-testid="chat-message-upload-progress-bar"
+                  className="h-full w-1/4 rounded-full bg-[var(--oh-color-primary)]"
+                  style={{
+                    animation:
+                      "oh-upload-indeterminate 1.2s ease-in-out infinite",
+                  }}
+                />
+              </>
+            ) : (
+              <div
+                data-testid="chat-message-upload-progress-bar"
+                className="h-full rounded-full bg-[var(--oh-color-primary)] transition-[width] duration-300 ease-in-out"
+                style={{ width: `${progressPct}%` }}
+              />
+            )}
+          </div>
         </div>
       </div>
     );

@@ -12,6 +12,17 @@ import {
 
 const FILE_UPLOAD_CONCURRENCY = 5;
 
+/**
+ * Progress info passed to the optional `onProgress` callback. `completed` is
+ * reported as soon as any individual file finishes (not just at batch
+ * boundaries), so progress advances smoothly even within a batch of
+ * `FILE_UPLOAD_CONCURRENCY` concurrent uploads.
+ */
+export interface UploadProgressInfo {
+  completed: number;
+  total: number;
+}
+
 export interface ConversationRuntimeContext {
   conversationUrl: string | null;
   sessionApiKey: string | null;
@@ -73,6 +84,7 @@ export async function uploadFilesToConversation(
   conversationId: string,
   files: File[],
   currentConversation?: AppConversation | null,
+  onProgress?: (info: UploadProgressInfo) => void,
 ): Promise<FileUploadSuccessResponse> {
   const workingDir = await resolveConversationUploadWorkingDir(
     conversationId,
@@ -103,6 +115,7 @@ export async function uploadFilesToConversation(
       workingDir,
       conversationUrl: cloudRuntime.conversationUrl,
       sessionApiKey: cloudRuntime.sessionApiKey,
+      onProgress,
     });
   }
 
@@ -111,6 +124,7 @@ export async function uploadFilesToConversation(
     workingDir,
     conversationUrl,
     sessionApiKey,
+    onProgress,
   });
 }
 
@@ -119,8 +133,10 @@ async function uploadFilesToRuntime(options: {
   workingDir: string;
   conversationUrl: string | null;
   sessionApiKey: string | null;
+  onProgress?: (info: UploadProgressInfo) => void;
 }): Promise<FileUploadSuccessResponse> {
-  const { files, workingDir, conversationUrl, sessionApiKey } = options;
+  const { files, workingDir, conversationUrl, sessionApiKey, onProgress } =
+    options;
   const workspace = new RemoteWorkspace(
     getAgentServerClientOptions({
       conversationUrl,
@@ -128,6 +144,12 @@ async function uploadFilesToRuntime(options: {
       workingDir,
     }),
   );
+
+  let completedCount = 0;
+  const reportProgress = () => {
+    completedCount += 1;
+    onProgress?.({ completed: completedCount, total: files.length });
+  };
 
   const uploadFile = async (file: File) => {
     try {
@@ -143,8 +165,10 @@ async function uploadFilesToRuntime(options: {
         sessionApiKey,
       });
       await workspace.fileUpload(file, uploadPath);
+      reportProgress();
       return { uploadedFile: safeName, skippedFile: null };
     } catch (error) {
+      reportProgress();
       return {
         uploadedFile: null,
         skippedFile: {
@@ -158,6 +182,11 @@ async function uploadFilesToRuntime(options: {
   const results: Awaited<ReturnType<typeof uploadFile>>[] = [];
   for (let index = 0; index < files.length; index += FILE_UPLOAD_CONCURRENCY) {
     const batch = files.slice(index, index + FILE_UPLOAD_CONCURRENCY);
+    // `Promise.all` still waits for the whole batch before the loop moves on
+    // (so we never exceed FILE_UPLOAD_CONCURRENCY in flight), but each file's
+    // own `reportProgress()` call fires the moment *that* file resolves
+    // rather than when the slowest file in the batch does — so progress
+    // advances smoothly instead of jumping in steps of `FILE_UPLOAD_CONCURRENCY`.
     results.push(...(await Promise.all(batch.map(uploadFile))));
   }
 

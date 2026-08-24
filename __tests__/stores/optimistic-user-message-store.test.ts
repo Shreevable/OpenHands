@@ -111,8 +111,7 @@ describe("optimistic-user-message-store", () => {
     const consumed = store.consumeMatchingPendingMessage(CONVO, "second");
 
     expect(consumed?.id).toBe(secondId);
-    const remaining =
-      useOptimisticUserMessageStore.getState().pendingMessages;
+    const remaining = useOptimisticUserMessageStore.getState().pendingMessages;
     expect(remaining).toHaveLength(1);
     expect(remaining[0].id).toBe(firstId);
   });
@@ -153,8 +152,7 @@ describe("optimistic-user-message-store", () => {
     const consumed = store.consumeMatchingPendingMessage(CONVO, "second");
 
     expect(consumed?.id).toBe(secondId);
-    const remaining =
-      useOptimisticUserMessageStore.getState().pendingMessages;
+    const remaining = useOptimisticUserMessageStore.getState().pendingMessages;
     expect(remaining).toHaveLength(1);
     expect(remaining[0].id).toBe(firstId);
     expect(remaining[0].status).toBe("error");
@@ -192,8 +190,7 @@ describe("optimistic-user-message-store", () => {
     const consumed = store.consumeMatchingPendingMessage("conv-b", "shared");
 
     expect(consumed?.id).toBe(bId);
-    const remaining =
-      useOptimisticUserMessageStore.getState().pendingMessages;
+    const remaining = useOptimisticUserMessageStore.getState().pendingMessages;
     expect(remaining).toHaveLength(1);
     expect(remaining[0].id).toBe(aId);
   });
@@ -256,8 +253,7 @@ describe("optimistic-user-message-store", () => {
 
     store.removePendingMessage(firstId);
 
-    const remaining =
-      useOptimisticUserMessageStore.getState().pendingMessages;
+    const remaining = useOptimisticUserMessageStore.getState().pendingMessages;
     expect(remaining.map((m) => m.text)).toEqual(["second"]);
   });
 
@@ -291,5 +287,116 @@ describe("optimistic-user-message-store", () => {
       ["real-convo", "hello"],
       ["other-convo", "untouched"],
     ]);
+  });
+
+  describe("upload lifecycle (#16430)", () => {
+    it("enqueues with status 'uploading' when requested", () => {
+      const store = useOptimisticUserMessageStore.getState();
+      const id = store.enqueuePendingMessage({
+        conversationId: CONVO,
+        text: "attach file",
+        status: "uploading",
+      });
+
+      const [entry] = useOptimisticUserMessageStore.getState().pendingMessages;
+      expect(entry.id).toBe(id);
+      expect(entry.status).toBe("uploading");
+      expect(entry.uploadProgress).toBeUndefined();
+    });
+
+    it("does not arm the send watchdog for an 'uploading' entry", () => {
+      const store = useOptimisticUserMessageStore.getState();
+      store.enqueuePendingMessage({
+        conversationId: CONVO,
+        text: "big upload",
+        status: "uploading",
+      });
+
+      // A real upload can legitimately take longer than the send timeout;
+      // the entry must not be auto-failed while still uploading.
+      vi.advanceTimersByTime(PENDING_MESSAGE_TIMEOUT_MS + 1000);
+
+      const [entry] = useOptimisticUserMessageStore.getState().pendingMessages;
+      expect(entry.status).toBe("uploading");
+    });
+
+    it("updatePendingMessageUploadProgress sets progress without affecting other entries", () => {
+      const store = useOptimisticUserMessageStore.getState();
+      const idA = store.enqueuePendingMessage({
+        conversationId: CONVO,
+        text: "a",
+        status: "uploading",
+      });
+      const idB = store.enqueuePendingMessage({
+        conversationId: CONVO,
+        text: "b",
+        status: "uploading",
+      });
+
+      store.updatePendingMessageUploadProgress(idA, { completed: 2, total: 5 });
+
+      const pending = useOptimisticUserMessageStore.getState().pendingMessages;
+      expect(pending.find((m) => m.id === idA)?.uploadProgress).toEqual({
+        completed: 2,
+        total: 5,
+      });
+      expect(pending.find((m) => m.id === idB)?.uploadProgress).toBeUndefined();
+    });
+
+    it("markPendingMessageUploaded transitions 'uploading' -> 'sending', bakes in content/fileUrls, and clears progress", () => {
+      const store = useOptimisticUserMessageStore.getState();
+      const id = store.enqueuePendingMessage({
+        conversationId: CONVO,
+        text: "attach",
+        content: "attach",
+        status: "uploading",
+      });
+      store.updatePendingMessageUploadProgress(id, { completed: 1, total: 3 });
+
+      store.markPendingMessageUploaded(id, {
+        content: "attach\n\nFiles: foo.txt",
+        fileUrls: ["foo.txt"],
+      });
+
+      const [entry] = useOptimisticUserMessageStore.getState().pendingMessages;
+      expect(entry.status).toBe("sending");
+      expect(entry.content).toBe("attach\n\nFiles: foo.txt");
+      expect(entry.fileUrls).toEqual(["foo.txt"]);
+      expect(entry.uploadProgress).toBeUndefined();
+    });
+
+    it("markPendingMessageUploaded arms the send watchdog for the new 'sending' state", () => {
+      const store = useOptimisticUserMessageStore.getState();
+      const id = store.enqueuePendingMessage({
+        conversationId: CONVO,
+        text: "attach",
+        status: "uploading",
+      });
+
+      store.markPendingMessageUploaded(id, {
+        content: "attach",
+        fileUrls: ["foo.txt"],
+      });
+      vi.advanceTimersByTime(PENDING_MESSAGE_TIMEOUT_MS);
+
+      const [entry] = useOptimisticUserMessageStore.getState().pendingMessages;
+      expect(entry.status).toBe("error");
+      expect(entry.errorMessage).toBe("Send timed out");
+    });
+
+    it("markPendingMessageError works on an 'uploading' entry (e.g. upload failed)", () => {
+      const store = useOptimisticUserMessageStore.getState();
+      const id = store.enqueuePendingMessage({
+        conversationId: CONVO,
+        text: "attach",
+        status: "uploading",
+      });
+
+      store.markPendingMessageError(id, "Upload failed");
+
+      const [entry] = useOptimisticUserMessageStore.getState().pendingMessages;
+      expect(entry.status).toBe("error");
+      expect(entry.errorMessage).toBe("Upload failed");
+    });
   });
 });
