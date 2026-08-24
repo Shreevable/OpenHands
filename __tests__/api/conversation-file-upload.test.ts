@@ -144,4 +144,71 @@ describe("uploadFilesToConversation", () => {
     );
     expect(result.uploaded_files).toEqual(["notes.md"]);
   });
+
+  describe("onProgress (#16430)", () => {
+    beforeEach(() => {
+      setRegisteredBackends([
+        {
+          id: "local-1",
+          name: "Local",
+          host: "http://127.0.0.1:18000",
+          apiKey: "local-key",
+          kind: "local",
+        },
+      ]);
+      setActiveSelection({ backendId: "local-1" });
+    });
+
+    it("reports completed=1/total=1 once the single upload resolves", async () => {
+      const onProgress = vi.fn();
+
+      await uploadFilesToConversation(
+        "conv-1",
+        [makeFile("a.txt")],
+        undefined,
+        onProgress,
+      );
+
+      expect(onProgress).toHaveBeenCalledTimes(1);
+      expect(onProgress).toHaveBeenCalledWith({ completed: 1, total: 1 });
+    });
+
+    it("reports progress once per file, not once per batch of 5", async () => {
+      const onProgress = vi.fn();
+      const files = Array.from({ length: 6 }, (_, i) => makeFile(`f${i}.txt`));
+
+      await uploadFilesToConversation("conv-1", files, undefined, onProgress);
+
+      // 6 files => 6 individual progress events (not 2, which is what a
+      // batch-level-only implementation would report for
+      // FILE_UPLOAD_CONCURRENCY=5).
+      expect(onProgress).toHaveBeenCalledTimes(6);
+      expect(onProgress).toHaveBeenLastCalledWith({ completed: 6, total: 6 });
+      const completedValues = onProgress.mock.calls.map(
+        ([info]) => info.completed,
+      );
+      expect(new Set(completedValues).size).toBe(6);
+    });
+
+    it("still reports progress for a file that fails to upload", async () => {
+      const onProgress = vi.fn();
+      fileUploadMock.mockRejectedValueOnce(new Error("network error"));
+
+      const result = await uploadFilesToConversation(
+        "conv-1",
+        [makeFile("bad.txt")],
+        undefined,
+        onProgress,
+      );
+
+      expect(result.skipped_files).toHaveLength(1);
+      expect(onProgress).toHaveBeenCalledWith({ completed: 1, total: 1 });
+    });
+
+    it("works fine without an onProgress callback", async () => {
+      await expect(
+        uploadFilesToConversation("conv-1", [makeFile("a.txt")]),
+      ).resolves.not.toThrow();
+    });
+  });
 });

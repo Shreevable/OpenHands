@@ -92,6 +92,12 @@ export function ChatInterface() {
   const markPendingMessageError = useOptimisticUserMessageStore(
     (state) => state.markPendingMessageError,
   );
+  const markPendingMessageUploaded = useOptimisticUserMessageStore(
+    (state) => state.markPendingMessageUploaded,
+  );
+  const updatePendingMessageUploadProgress = useOptimisticUserMessageStore(
+    (state) => state.updatePendingMessageUploadProgress,
+  );
   const pendingMessages = useOptimisticUserMessageStore(
     (state) => state.pendingMessages,
   );
@@ -350,34 +356,34 @@ export function ChatInterface() {
     const imageUrls = await Promise.all(promises);
 
     const timestamp = new Date().toISOString();
+    const hasFiles = files.length > 0;
 
-    const { skipped_files: skippedFiles, uploaded_files: uploadedFiles } =
-      files.length > 0
-        ? await uploadFiles({ conversationId: conversationId!, files })
-        : { skipped_files: [], uploaded_files: [] };
-
-    skippedFiles.forEach((f) => displayErrorToast(f.reason));
-
-    const filePrompt = `${t(I18nKey.CHAT_INTERFACE$AUGMENTED_PROMPT_FILES_TITLE)}: ${uploadedFiles.join("\n\n")}`;
-    const prompt =
-      uploadedFiles.length > 0 ? `${content}\n\n${filePrompt}` : content;
-
-    // Enqueue the message into the local pending queue with status "sending"
-    // so the user immediately sees it in the chat with a faded treatment. The
-    // entry is removed when the WebSocket echoes back the corresponding
-    // `UserMessageEvent`. If the API call to send the message fails, the entry
-    // is flipped to "error" with a retry link.
+    // Enqueue the message into the local pending queue IMMEDIATELY — before
+    // any upload/network I/O — so the user's prompt is always visible with a
+    // faded treatment instead of vanishing while files upload in the
+    // background. Attachments start the bubble in "uploading" status; the
+    // entry transitions to "sending" once the upload finishes (see
+    // `markPendingMessageUploaded` below), and is removed entirely when the
+    // WebSocket echoes back the corresponding `UserMessageEvent`. If either
+    // the upload or the send fails, the entry is flipped to "error" with a
+    // retry link.
     const pendingId = enqueuePendingMessage({
       conversationId: conversationId!,
       // `text` is what the user sees in the bubble; `content` is what we
       // actually hand to the server (the prompt may include an appended
       // "Files uploaded: …" block) and is what the echo will be matched
-      // against. They're different when there are file attachments.
+      // against. They're different when there are file attachments. The
+      // final `content`/`fileUrls` aren't known until upload completes, so
+      // we seed `content` with the raw text for now.
       text: content,
-      content: prompt,
+      content,
       imageUrls,
-      fileUrls: uploadedFiles,
+      fileUrls: [],
       timestamp,
+      status: hasFiles ? "uploading" : "sending",
+      uploadProgress: hasFiles
+        ? { completed: 0, total: files.length }
+        : undefined,
     });
     // Submitting a new prompt should always pull the chat back to the
     // latest message even if the user had scrolled up. This also re-arms
@@ -386,6 +392,40 @@ export function ChatInterface() {
     setMessageToSend("");
 
     try {
+      let uploadedFiles: string[] = [];
+
+      if (hasFiles) {
+        const { skipped_files: skippedFiles, uploaded_files: uploaded } =
+          await uploadFiles({
+            conversationId: conversationId!,
+            files,
+            onProgress: ({ completed, total }) => {
+              updatePendingMessageUploadProgress(pendingId, {
+                completed,
+                total,
+              });
+            },
+          });
+
+        skippedFiles.forEach((f) => displayErrorToast(f.reason));
+        uploadedFiles = uploaded;
+      }
+
+      const filePrompt = `${t(I18nKey.CHAT_INTERFACE$AUGMENTED_PROMPT_FILES_TITLE)}: ${uploadedFiles.join("\n\n")}`;
+      const prompt =
+        uploadedFiles.length > 0 ? `${content}\n\n${filePrompt}` : content;
+
+      if (hasFiles) {
+        // Transition the bubble from "uploading" → "sending" and bake in the
+        // final prompt + file paths so echo-matching works correctly. Only
+        // needed when we actually started in "uploading" — the no-attachment
+        // path enqueued straight into "sending" already.
+        markPendingMessageUploaded(pendingId, {
+          content: prompt,
+          fileUrls: uploadedFiles,
+        });
+      }
+
       await send(
         createChatMessage(prompt, imageUrls, uploadedFiles, timestamp),
       );

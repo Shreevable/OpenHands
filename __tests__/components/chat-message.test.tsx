@@ -209,6 +209,76 @@ describe("ChatMessage", () => {
     expect(onStop).toHaveBeenCalledTimes(1);
   });
 
+  it("shows determinate upload progress for multi-file uploads (#16430)", () => {
+    render(
+      <ChatMessage
+        type="user"
+        message="attach"
+        pendingStatus="uploading"
+        uploadProgress={{ completed: 2, total: 5 }}
+      />,
+    );
+
+    expect(screen.getByTestId("chat-message-uploading")).toBeInTheDocument();
+    const progressbar = screen.getByRole("progressbar");
+    expect(progressbar).toHaveAttribute("aria-valuenow", "40");
+    const bar = screen.getByTestId("chat-message-upload-progress-bar");
+    expect(bar).toHaveStyle({ width: "40%" });
+  });
+
+  it("shows an indeterminate upload bar for a single-file upload (#16430)", () => {
+    // A single file gives no partial signal (it's either in flight or done),
+    // so a numeric percentage would misleadingly sit at 0% then jump to
+    // 100%. The bar should render as indeterminate instead.
+    render(
+      <ChatMessage
+        type="user"
+        message="attach"
+        pendingStatus="uploading"
+        uploadProgress={{ completed: 0, total: 1 }}
+      />,
+    );
+
+    const progressbar = screen.getByRole("progressbar");
+    expect(progressbar).not.toHaveAttribute("aria-valuenow");
+    const bar = screen.getByTestId("chat-message-upload-progress-bar");
+    expect(bar).not.toHaveStyle({ width: "0%" });
+  });
+
+  it("keeps the message bubble visible (dimmed) and dims it while uploading (#16430)", () => {
+    render(
+      <ChatMessage
+        type="user"
+        message="attach"
+        pendingStatus="uploading"
+        uploadProgress={{ completed: 1, total: 3 }}
+      />,
+    );
+
+    const bubble = screen.getByTestId("user-message");
+    expect(bubble).toBeInTheDocument();
+    expect(bubble.className).toContain("opacity-60");
+    expect(screen.getByText("attach")).toBeInTheDocument();
+  });
+
+  it("allows stopping an in-progress upload the same as a sending message (#16430)", () => {
+    const onStop = vi.fn();
+    render(
+      <ChatMessage
+        type="user"
+        message="attach"
+        pendingStatus="uploading"
+        uploadProgress={{ completed: 1, total: 3 }}
+        onStop={onStop}
+      />,
+    );
+
+    fireEvent.mouseEnter(screen.getByTestId("user-message"));
+    fireEvent.click(screen.getByTestId("chat-message-stop"));
+
+    expect(onStop).toHaveBeenCalledTimes(1);
+  });
+
   it("shows retry and dismiss controls for a failed user message", async () => {
     const onRetry = vi.fn();
     const onDismiss = vi.fn();
