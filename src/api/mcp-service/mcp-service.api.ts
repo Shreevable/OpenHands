@@ -16,6 +16,7 @@ import type {
   MCPServerConfig,
 } from "#/types/mcp-server";
 import { redactMcpSecrets } from "#/utils/redact-mcp-secrets";
+import { isValidVerificationUrl } from "#/utils/verification-url";
 import { substituteRedactedMcpCredentials } from "./mcp-redacted-credentials";
 
 const OAUTH_MCP_TEST_TIMEOUT_SECONDS = 120;
@@ -281,6 +282,15 @@ class McpService {
         );
       }
 
+      if (!isValidVerificationUrl(start.authorization_url)) {
+        popup?.close();
+        return finalize({
+          ok: false,
+          error: "OAuth authorization URL is invalid",
+          error_kind: "unknown",
+        });
+      }
+
       if (popup) {
         popup.location.href = start.authorization_url;
       }
@@ -301,6 +311,7 @@ class McpService {
         }
       }
 
+      popup?.close();
       return {
         ok: false,
         error: "OAuth authorization timed out",
