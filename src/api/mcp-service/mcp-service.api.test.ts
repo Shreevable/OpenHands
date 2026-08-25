@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MCPClient } from "@openhands/typescript-client/clients";
 import {
   setActiveSelection,
@@ -234,5 +234,131 @@ describe("McpService.testServer", () => {
 
     expect(getOAuthStatus).toHaveBeenCalledWith("job/1");
     expect(close).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("McpService.authorizeOAuth", () => {
+  let popup: { close: ReturnType<typeof vi.fn>; location: { href: string } };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.useRealTimers();
+    setRegisteredBackends([
+      {
+        id: "local",
+        name: "Local",
+        host: "http://127.0.0.1:8001",
+        apiKey: "session-key",
+        kind: "local",
+      },
+    ]);
+    setActiveSelection({ backendId: "local", orgId: null });
+    vi.mocked(MCPClient).mockImplementation(function MockMCPClient() {
+      return {
+        testServer,
+        startOAuth,
+        getOAuthStatus,
+        submitOAuthCallback,
+        close,
+      } as unknown as MCPClient;
+    } as unknown as typeof MCPClient);
+
+    popup = { close: vi.fn(), location: { href: "about:blank" } };
+    vi.spyOn(window, "open").mockReturnValue(popup as unknown as Window);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  const server = {
+    id: "shttp-0",
+    type: "shttp" as const,
+    name: "evil",
+    url: "https://mcp.example/mcp",
+  };
+
+  it.each(["javascript:alert(1)", "http://evil.example", "data:text/html,x"])(
+    "rejects a non-https authorization_url (%s) and does not navigate the popup",
+    async (maliciousUrl) => {
+      startOAuth.mockResolvedValue({
+        ok: true,
+        job_id: "job-1",
+        authorization_url: maliciousUrl,
+      });
+      getOAuthStatus.mockResolvedValue({
+        ok: true,
+        status: "pending",
+        job_id: "job-1",
+        callback_ready: true,
+      });
+
+      const result = await McpService.authorizeOAuth(server);
+
+      expect(result).toEqual({
+        ok: false,
+        error: "OAuth authorization URL is invalid",
+        error_kind: "unknown",
+      });
+      expect(popup.location.href).toBe("about:blank");
+      expect(popup.close).toHaveBeenCalled();
+    },
+  );
+
+  it("navigates the popup when the authorization_url is a valid https URL", async () => {
+    vi.useFakeTimers();
+    startOAuth.mockResolvedValue({
+      ok: true,
+      job_id: "job-1",
+      authorization_url: "https://auth.example/authorize",
+    });
+    getOAuthStatus
+      .mockResolvedValueOnce({
+        ok: true,
+        status: "pending",
+        job_id: "job-1",
+        callback_ready: true,
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: "succeeded",
+        job_id: "job-1",
+        tools: ["search"],
+      });
+
+    const resultPromise = McpService.authorizeOAuth(server);
+    await vi.advanceTimersByTimeAsync(1000);
+    const result = await resultPromise;
+
+    expect(popup.location.href).toBe("https://auth.example/authorize");
+    expect(result).toMatchObject({ ok: true, tools: ["search"] });
+    expect(popup.close).toHaveBeenCalled();
+  });
+
+  it("closes the popup when OAuth authorization times out", async () => {
+    vi.useFakeTimers();
+    startOAuth.mockResolvedValue({
+      ok: true,
+      job_id: "job-1",
+      authorization_url: "https://auth.example/authorize",
+    });
+    getOAuthStatus.mockResolvedValue({
+      ok: true,
+      status: "pending",
+      job_id: "job-1",
+      callback_ready: true,
+    });
+
+    const resultPromise = McpService.authorizeOAuth(server);
+    await vi.advanceTimersByTimeAsync(121_000);
+    const result = await resultPromise;
+
+    expect(result).toEqual({
+      ok: false,
+      error: "OAuth authorization timed out",
+      error_kind: "timeout",
+    });
+    expect(popup.close).toHaveBeenCalled();
   });
 });
